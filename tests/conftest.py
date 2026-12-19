@@ -1,3 +1,8 @@
+import os
+
+# Tests describe the original provider regardless of the local .env.
+os.environ["LLM_PROVIDER"] = "bailian"
+
 from dataclasses import replace
 
 import pytest

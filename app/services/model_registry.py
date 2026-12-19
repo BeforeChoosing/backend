@@ -51,6 +51,10 @@ class ModelRegistry:
         return ModelSelection(f"text:{normalized_tier}", _unique(candidates))
 
     def is_thinking_model(self, model: str) -> bool:
+        # OpenAI models reason internally but keep JSON mode and expose no
+        # DashScope ``reasoning_content``, so they use the structured path.
+        if getattr(self.settings, "llm_provider", "bailian") == "openai":
+            return False
         return model in {
             *getattr(self.settings, "qwen_thinking_models", ()),
             *getattr(self.settings, "qwen_thinking_fallback_models", ()),

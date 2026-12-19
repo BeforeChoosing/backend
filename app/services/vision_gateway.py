@@ -15,6 +15,10 @@ from app.services.llm_gateway import (
     LLMGatewayCancelledError,
     LLMGatewayError,
     LLMGatewayTimeoutError,
+    apply_provider_options,
+    missing_key_message,
+    provider_label,
+    provider_service,
 )
 from app.services.audit_log import record_model_call
 from app.services.llm_request_queue import LLMRequestCancelled, get_llm_request_queue
@@ -71,7 +75,7 @@ class DashScopeVisionGateway:
         pool: VisionModelPool = "ocr",
     ) -> tuple[dict[str, Any], str]:
         if not self.settings.qwen_configured:
-            raise LLMGatewayError("未配置 DASHSCOPE_API_KEY，无法调用百炼视觉模型。")
+            raise LLMGatewayError(missing_key_message(self.settings))
         selection = (
             ModelSelection(f"vision:explicit:{model}", (model,))
             if model
@@ -138,7 +142,10 @@ class DashScopeVisionGateway:
                     }
                     request = urllib.request.Request(
                         self.settings.dashscope_base_url,
-                        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        data=json.dumps(
+                            apply_provider_options(self.settings, payload),
+                            ensure_ascii=False,
+                        ).encode("utf-8"),
                         headers={
                             "Authorization": f"Bearer {self.settings.dashscope_api_key}",
                             "Content-Type": "application/json",
@@ -160,7 +167,7 @@ class DashScopeVisionGateway:
                             self._log_failover(selection.pool, selected_model, exc.code)
                             continue
                         raise LLMGatewayError(
-                            f"百炼视觉请求失败（HTTP {exc.code}）：{body}"
+                            f"{provider_label(self.settings)}视觉请求失败（HTTP {exc.code}）：{body}"
                         ) from exc
                     except TimeoutError as exc:
                         self.model_health.record_failure(selected_model)
@@ -169,7 +176,7 @@ class DashScopeVisionGateway:
                             remaining_models.remove(selected_model)
                             self._log_failover(selection.pool, selected_model, "timeout")
                             continue
-                        raise LLMGatewayTimeoutError("百炼视觉响应超时。") from exc
+                        raise LLMGatewayTimeoutError(f"{provider_label(self.settings)}视觉响应超时。") from exc
                     except urllib.error.URLError as exc:
                         self.model_health.record_failure(selected_model)
                         if len(remaining_models) > 1:
@@ -177,7 +184,7 @@ class DashScopeVisionGateway:
                             remaining_models.remove(selected_model)
                             self._log_failover(selection.pool, selected_model, "connection")
                             continue
-                        raise LLMGatewayError(f"百炼视觉请求无法连接：{exc}") from exc
+                        raise LLMGatewayError(f"{provider_label(self.settings)}视觉请求无法连接：{exc}") from exc
                     self.model_health.record_success(selected_model)
                     break
                 break
@@ -186,11 +193,11 @@ class DashScopeVisionGateway:
         try:
             response_payload = json.loads(raw_body)
         except json.JSONDecodeError as exc:
-            raise LLMGatewayError("百炼视觉返回的响应不是合法 JSON。") from exc
+            raise LLMGatewayError(f"{provider_label(self.settings)}视觉返回的响应不是合法 JSON。") from exc
         usage = response_payload.get("usage") if isinstance(response_payload, dict) else None
         record_model_call(
             getattr(self.settings, "profile_db_path", "profile.db"),
-            service="qwen-vl",
+            service=f"{provider_service(self.settings)}-vl",
             model=selected_model,
             duration_ms=(time.perf_counter() - (upstream_started or started)) * 1000,
             input_tokens=_usage_int(usage, "prompt_tokens", "input_tokens"),

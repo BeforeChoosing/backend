@@ -41,6 +41,40 @@ def llm_error_status(error: LLMGatewayError) -> int:
     return 503
 
 
+def _is_openai(settings: Any) -> bool:
+    return getattr(settings, "llm_provider", "bailian") == "openai"
+
+
+def provider_label(settings: Any) -> str:
+    return "OpenAI " if _is_openai(settings) else "百炼"
+
+
+def provider_service(settings: Any) -> str:
+    """Name written to the usage log, so GPT runs are never recorded as Qwen."""
+    return "openai" if _is_openai(settings) else "qwen"
+
+
+def missing_key_message(settings: Any) -> str:
+    key, label = (
+        ("OPENAI_API_KEY", " OpenAI ") if _is_openai(settings)
+        else ("DASHSCOPE_API_KEY", "百炼")
+    )
+    return (
+        f"未配置 {key}。请在 backend/.env 中配置{label}密钥，"
+        "不会使用伪造结果代替模型响应。"
+    )
+
+
+def apply_provider_options(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Replace DashScope-only options that OpenAI chat completions rejects."""
+    if not _is_openai(settings):
+        return payload
+    for name in ("temperature", "enable_thinking", "thinking_budget", "preserve_thinking"):
+        payload.pop(name, None)
+    payload["reasoning_effort"] = settings.openai_reasoning_effort
+    return payload
+
+
 class DashScopeQwenGateway:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -59,10 +93,7 @@ class DashScopeQwenGateway:
         validator: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         if not self.settings.qwen_configured:
-            raise LLMGatewayError(
-                "未配置 DASHSCOPE_API_KEY。请在 backend/.env 中配置百炼密钥，"
-                "不会使用伪造结果代替模型响应。"
-            )
+            raise LLMGatewayError(missing_key_message(self.settings))
 
         # Dedicated thinking models do not support DashScope JSON mode.  Use
         # the streaming endpoint internally, collect the complete text, and
@@ -124,7 +155,7 @@ class DashScopeQwenGateway:
                     except urllib.error.HTTPError as exc:
                         body = exc.read().decode("utf-8", errors="replace")[:500]
                         last_error = LLMGatewayError(
-                            f"百炼请求失败（HTTP {exc.code}）：{body}"
+                            f"{provider_label(self.settings)}请求失败（HTTP {exc.code}）：{body}"
                         )
                         if exc.code in _RETRYABLE_HTTP_STATUSES:
                             self.model_health.record_failure(selected_model)
@@ -142,7 +173,7 @@ class DashScopeQwenGateway:
                             self._log_failover(selection.pool, selected_model, "timeout")
                             continue
                         raise LLMGatewayTimeoutError(
-                            "百炼响应超时，请稍后查看当前记录。"
+                            f"{provider_label(self.settings)}响应超时，请稍后查看当前记录。"
                         ) from exc
                     except urllib.error.URLError as exc:
                         self.model_health.record_failure(selected_model)
@@ -153,14 +184,14 @@ class DashScopeQwenGateway:
                             continue
                         if isinstance(exc.reason, TimeoutError):
                             raise LLMGatewayTimeoutError(
-                                "百炼响应超时，请稍后查看当前记录。"
+                                f"{provider_label(self.settings)}响应超时，请稍后查看当前记录。"
                             ) from exc
-                        raise LLMGatewayError(f"百炼请求无法连接：{exc}") from exc
+                        raise LLMGatewayError(f"{provider_label(self.settings)}请求无法连接：{exc}") from exc
 
                     try:
                         response_payload = json.loads(raw_body)
                         if not isinstance(response_payload, dict):
-                            raise LLMGatewayError("百炼返回的响应不是 JSON 对象。")
+                            raise LLMGatewayError(f"{provider_label(self.settings)}返回的响应不是 JSON 对象。")
                         content = self._extract_content(response_payload)
                         parsed = self._parse_json_content(content)
                         if validator is not None:
@@ -187,7 +218,7 @@ class DashScopeQwenGateway:
                     usage = response_payload.get("usage")
                     record_model_call(
                         getattr(self.settings, "profile_db_path", "profile.db"),
-                        service="qwen",
+                        service=provider_service(self.settings),
                         model=selected_model,
                         duration_ms=(time.perf_counter() - upstream_started) * 1000,
                         input_tokens=_usage_int(usage, "prompt_tokens", "input_tokens"),
@@ -235,10 +266,7 @@ class DashScopeQwenGateway:
         """
 
         if not self.settings.qwen_configured:
-            raise LLMGatewayError(
-                "未配置 DASHSCOPE_API_KEY。请在 backend/.env 中配置百炼密钥，"
-                "不会使用伪造结果代替模型响应。"
-            )
+            raise LLMGatewayError(missing_key_message(self.settings))
 
         context = get_request_context()
         registry = ModelRegistry(self.settings)
@@ -312,7 +340,7 @@ class DashScopeQwenGateway:
                                     chunk = json.loads(data)
                                 except json.JSONDecodeError as exc:
                                     raise LLMGatewayError(
-                                        "百炼流式响应包不是合法 JSON。"
+                                        f"{provider_label(self.settings)}流式响应包不是合法 JSON。"
                                     ) from exc
                                 if isinstance(chunk, dict) and chunk.get("usage"):
                                     usage = chunk["usage"]
@@ -330,22 +358,22 @@ class DashScopeQwenGateway:
                     except urllib.error.HTTPError as exc:
                         body = exc.read().decode("utf-8", errors="replace")[:500]
                         last_error = LLMGatewayError(
-                            f"百炼请求失败（HTTP {exc.code}）：{body}"
+                            f"{provider_label(self.settings)}请求失败（HTTP {exc.code}）：{body}"
                         )
                         retryable = exc.code in _RETRYABLE_HTTP_STATUSES
                     except TimeoutError as exc:
                         last_error = LLMGatewayTimeoutError(
-                            "百炼响应超时，请稍后查看当前记录。"
+                            f"{provider_label(self.settings)}响应超时，请稍后查看当前记录。"
                         )
                         retryable = True
                     except urllib.error.URLError as exc:
                         if isinstance(exc.reason, TimeoutError):
                             last_error = LLMGatewayTimeoutError(
-                                "百炼响应超时，请稍后查看当前记录。"
+                                f"{provider_label(self.settings)}响应超时，请稍后查看当前记录。"
                             )
                         else:
                             last_error = LLMGatewayError(
-                                f"百炼请求无法连接：{exc}"
+                                f"{provider_label(self.settings)}请求无法连接：{exc}"
                             )
                         retryable = True
                     else:
@@ -353,7 +381,7 @@ class DashScopeQwenGateway:
                             content = "".join(content_parts)
                             if not content.strip():
                                 raise LLMGatewayError(
-                                    "百炼流式响应中没有可读取的模型文本。"
+                                    f"{provider_label(self.settings)}流式响应中没有可读取的模型文本。"
                                 )
                             parsed = self._parse_json_content(content)
                             if validator is not None:
@@ -378,7 +406,7 @@ class DashScopeQwenGateway:
                                             "profile_db_path",
                                             "profile.db",
                                         ),
-                                        service="qwen",
+                                        service=provider_service(self.settings),
                                         model=selected_model,
                                         duration_ms=(
                                             time.perf_counter() - upstream_started
@@ -428,7 +456,7 @@ class DashScopeQwenGateway:
                                     "profile_db_path",
                                     "profile.db",
                                 ),
-                                service="qwen",
+                                service=provider_service(self.settings),
                                 model=selected_model,
                                 duration_ms=(
                                     time.perf_counter() - upstream_started
@@ -574,7 +602,9 @@ class DashScopeQwenGateway:
             headers["Accept"] = "text/event-stream"
         return urllib.request.Request(
             self.settings.dashscope_base_url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            data=json.dumps(
+                apply_provider_options(self.settings, payload), ensure_ascii=False
+            ).encode("utf-8"),
             headers=headers,
             method="POST",
         )

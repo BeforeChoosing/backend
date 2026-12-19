@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 from urllib.parse import urlsplit, urlunsplit
 
@@ -60,6 +60,16 @@ class Settings:
     api_prefix: str = "/api/v1"
     dashscope_api_key: str = os.getenv("DASHSCOPE_API_KEY", "")
     dashscope_base_url: str = _CHAT_URL
+    # "bailian" is the original behavior. "openai" is a local reproduction
+    # option; get_settings() then points the chat fields below at OpenAI.
+    llm_provider: str = _env_or_default("LLM_PROVIDER", "bailian").lower()
+    openai_api_key: str = os.getenv("OPENAI_API_KEY", "").strip()
+    openai_base_url: str = _env_or_default(
+        "OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions"
+    )
+    openai_model: str = _env_or_default("OPENAI_MODEL", "gpt-6.2-sol")
+    openai_fast_model: str = _env_or_default("OPENAI_FAST_MODEL", "gpt-6-luna")
+    openai_reasoning_effort: str = _env_or_default("OPENAI_REASONING_EFFORT", "low")
     qwen_model: str = os.getenv("QWEN_MODEL", "qwen3.6-plus")
     qwen_fast_model: str = os.getenv("QWEN_FAST_MODEL", "qwen3.6-flash")
     qwen_fast_models: tuple[str, ...] = _csv(
@@ -208,5 +218,44 @@ class Settings:
         return bool(self.dashscope_api_key)
 
 
+def _with_openai(settings: Settings) -> Settings:
+    """Route chat and vision to OpenAI; keep retrieval local.
+
+    Bailian retrieval URLs are blanked so the OpenAI key can never be sent to
+    Aliyun, and career retrieval uses the local FTS5 index.
+    """
+    main = (settings.openai_model,)
+    fast = (settings.openai_fast_model,)
+    return replace(
+        settings,
+        dashscope_api_key=settings.openai_api_key,
+        dashscope_base_url=settings.openai_base_url,
+        qwen_model=settings.openai_model,
+        qwen_fast_model=settings.openai_fast_model,
+        qwen_fast_models=fast,
+        qwen_balanced_models=main,
+        qwen_reasoning_models=main,
+        qwen_comprehensive_models=main,
+        qwen_thinking_models=main,
+        qwen_thinking_fallback_models=(),
+        trial_base_model=settings.openai_model,
+        trial_sft_model="",
+        trial_verifier_model="",
+        bailian_vision_model=settings.openai_model,
+        ocr_fast_models=main,
+        ocr_specialist_models=main,
+        vision_general_models=main,
+        vision_reasoning_models=main,
+        rag_retriever_mode="fts",
+        bailian_embedding_url="",
+        bailian_rerank_url="",
+    )
+
+
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    if settings.llm_provider == "openai":
+        return _with_openai(settings)
+    if settings.llm_provider != "bailian":
+        raise ValueError("LLM_PROVIDER 只能是 bailian 或 openai。")
+    return settings

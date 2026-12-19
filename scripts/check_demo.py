@@ -40,6 +40,15 @@ class CheckResult:
 
 
 def check_configuration(settings: Settings) -> CheckResult:
+    if settings.llm_provider == "openai":
+        if not settings.openai_api_key:
+            return CheckResult("环境配置", False, "缺少或无效：OPENAI_API_KEY")
+        return CheckResult(
+            "环境配置",
+            True,
+            f"OpenAI {settings.qwen_model} / {settings.qwen_fast_model}；"
+            "岗位检索使用本地 FTS5；密钥已配置",
+        )
     missing = []
     if not settings.dashscope_api_key:
         missing.append("DASHSCOPE_API_KEY")
@@ -168,13 +177,13 @@ def check_live_qwen(settings: Settings) -> CheckResult:
     try:
         payload = DashScopeQwenGateway(settings).generate_json(
             "你是接口连通性检查助手。只输出 JSON 对象，不提供额外说明。",
-            '{"task":"返回 status=ok 和 provider=Qwen"}',
+            '{"task":"返回 status=ok"}',
         )
     except Exception as exc:  # noqa: BLE001 - surface gateway diagnostics in CLI
-        return CheckResult("百炼真实调用", False, str(exc))
+        return CheckResult("模型真实调用", False, str(exc))
     if payload.get("status") != "ok":
-        return CheckResult("百炼真实调用", False, "模型已响应，但未返回预期 status=ok")
-    return CheckResult("百炼真实调用", True, "已完成 1 次 Qwen JSON 连通性调用")
+        return CheckResult("模型真实调用", False, "模型已响应，但未返回预期 status=ok")
+    return CheckResult("模型真实调用", True, f"已完成 1 次 {settings.qwen_model} JSON 连通性调用")
 
 
 def check_live_rag(settings: Settings) -> CheckResult:
