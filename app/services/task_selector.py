@@ -1,6 +1,7 @@
 from collections import Counter
 
-from app.schemas.profile import ProfileCard, ProfileEvidenceRecord
+from app.schemas.hypothesis import AbilityHypothesis
+from app.schemas.profile import CardProposal, ProfileCard, ProfileEvidenceRecord
 from app.schemas.task_catalog import TaskId, TrialTaskCandidate, TrialTaskRecommendation
 from app.services.ability_matching import CATEGORY_SKILL_WEIGHTS
 from app.tasks.catalog import TASK_CATALOG
@@ -76,6 +77,7 @@ def recommend_trial_task(
     *,
     evidence_records: list[ProfileEvidenceRecord] | None = None,
     target_role: str = "AI 产品经理",
+    unsure_abilities: list[AbilityHypothesis] | None = None,
 ) -> TrialTaskRecommendation:
     """Rank the fixed task catalog without asking the LLM to create or rewrite tasks."""
     if not cards:
@@ -112,10 +114,15 @@ def recommend_trial_task(
         for skill, weight in CATEGORY_SKILL_WEIGHTS.get(card.category, {}).items():
             skill_scores[skill] += weight * pending_multiplier
 
+    # Abilities the student is still unsure about steer selection, but count for
+    # less than anything they have confirmed.
+    for hypothesis in unsure_abilities or []:
+        for skill, weight in CATEGORY_SKILL_WEIGHTS.get(hypothesis.proposal.category, {}).items():
+            skill_scores[skill] += weight * 0.5
+
     completed = {task_id for task_id in completed_task_ids if task_id in TASK_CATALOG}
-    # Completed tasks remain available for deliberate re-validation. Prefer a
-    # not-yet-completed task when the evidence is otherwise equivalent, but do
-    # not remove a completed task from the candidate pool.
+    # Completed tasks remain candidates for deliberate re-validation, but the
+    # one we recommend is a task the student has not done yet, if any is left.
     available_ids = list(TASK_CATALOG)
 
     ranked: list[tuple[str, float]] = []
@@ -137,12 +144,14 @@ def recommend_trial_task(
                     score += 1.5
                 if any(keyword in latest_evaluation.next_step.lower() for keyword in TASK_KEYWORDS[task_id]):
                     score += 2.5
-        if task_id in completed:
-            score -= 1.0
         ranked.append((task_id, round(score, 2)))
 
     order = {task_id: index for index, task_id in enumerate(TASK_CATALOG)}
     ranked.sort(key=lambda item: (-item[1], order[item[0]]))
+    fresh = next((item for item in ranked if item[0] not in completed), None)
+    if fresh is not None:
+        ranked.remove(fresh)
+        ranked.insert(0, fresh)
     candidates = [
         TrialTaskCandidate(
             task_id=task_id,  # type: ignore[arg-type]
@@ -160,3 +169,34 @@ def recommend_trial_task(
         candidates=candidates,
         completed_task_ids=sorted(completed),  # type: ignore[arg-type]
     )
+
+
+def select_task_for_hypothesis(
+    proposal: CardProposal,
+    completed_task_ids: list[str],
+) -> tuple[str, str]:
+    """Pick the catalog task that best tests one unsure ability, and say why."""
+    weights = CATEGORY_SKILL_WEIGHTS.get(proposal.category, {})
+    text = " ".join(
+        [proposal.title, proposal.description, proposal.detail, proposal.next_verification]
+    ).lower()
+
+    def rank(task_id: str) -> tuple[bool, float, float]:
+        task = TASK_CATALOG[task_id]
+        fit = weights.get(task.primary_skill, 0) + sum(
+            weights.get(skill, 0) * 0.25 for skill in task.supporting_skills
+        )
+        keywords = sum(3.0 for word in TASK_KEYWORDS[task_id] if word in text) + sum(
+            1.5 for word in TRACK_KEYWORDS[task.track] if word in text
+        )
+        return (task_id not in completed_task_ids, fit + keywords, fit)
+
+    task_id = max(TASK_CATALOG, key=rank)
+    task = TASK_CATALOG[task_id]
+    if weights.get(task.primary_skill, 0) >= 5:
+        reason = f"这个任务主要练{task.primary_skill}，和“{proposal.title}”关系比较近。"
+    else:
+        reason = f"任务库里没有正好对应“{proposal.title}”的任务，这个最接近，主要练{task.primary_skill}。"
+    if task_id in completed_task_ids:
+        reason += "你以前做过它，这次可以换个做法。"
+    return task_id, reason

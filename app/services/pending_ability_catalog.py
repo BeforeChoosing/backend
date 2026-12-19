@@ -1,11 +1,15 @@
 from dataclasses import dataclass
 
+from app.schemas.hypothesis import AbilityHypothesis
 from app.schemas.profile import ProfileCard
 from app.schemas.task_catalog import (
     DynamicTrialPendingAbility,
     TrialAbilityChallenge,
     TrialTaskDefinition,
 )
+from app.services.ability_matching import CATEGORY_SKILL_WEIGHTS
+
+
 @dataclass(frozen=True)
 class PendingAbilityTemplate:
     title: str
@@ -113,6 +117,27 @@ def _template_already_confirmed(
         template.title == card.title
         or core_title in card.title
         for card in confirmed_cards
+    )
+
+
+def hypothesis_as_pending_ability(
+    task: TrialTaskDefinition,
+    hypothesis: AbilityHypothesis,
+) -> DynamicTrialPendingAbility:
+    """Offer the student's own unsure ability in place of the preset templates."""
+    weights = CATEGORY_SKILL_WEIGHTS.get(hypothesis.proposal.category, {})
+
+    def score(challenge: TrialAbilityChallenge) -> float:
+        return max((weights.get(skill, 0) for skill in challenge.target_skills), default=0)
+
+    challenge = max(task.ability_challenges, key=score)
+    return DynamicTrialPendingAbility(
+        id=f"pending:{hypothesis.id}",
+        challenge_id=challenge.id,
+        title=hypothesis.proposal.title,
+        description=hypothesis.proposal.description,
+        # Only claim skills this ability's category is actually related to.
+        target_skills=sorted(weights, key=lambda skill: -weights[skill])[:3],
     )
 
 

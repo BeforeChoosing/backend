@@ -18,6 +18,8 @@ _MEMORY_TABLES = (
     "profile_conversation_snapshots",
     "trial_sessions",
     "dynamic_trial_sessions",
+    "ability_hypotheses",
+    "ability_hypothesis_events",
     "profile_uploaded_materials",
     "model_response_cache",
 )

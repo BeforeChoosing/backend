@@ -47,6 +47,7 @@ from app.services.profile_exploration_controller import (
     CONTROLLER_VERSION,
     apply_exploration_controller,
 )
+from app.services.hypothesis_store import HypothesisStore
 from app.services.profile_store import ProfileStore
 from app.services.user_data import user_data_path
 from app.services.user_memory import reset_user_memory
@@ -672,6 +673,7 @@ def delete_profile_conversation_snapshot(conversation_id: str) -> dict[str, bool
 @router.post("/cards/confirm", response_model=ProfileCardsResponse)
 def confirm_profile_cards(request: ConfirmProfileCardsRequest) -> ProfileCardsResponse:
     response = _profile_store().confirm_cards(request.cards, request.trace_id)
+    HypothesisStore(_profile_store().db_path).resolve_confirmed_directly(request.cards)
     _record_business_event(
         "profile_cards",
         "profile.cards.confirm",

@@ -41,7 +41,11 @@ from app.services.ability_matching import evaluate_card_play_round
 from app.services.dynamic_trial_store import DynamicTrialStore
 from app.services.model_response_cache import ModelResponseCache
 from app.services.profile_store import ProfileStore
-from app.services.pending_ability_catalog import generate_pending_abilities
+from app.services.hypothesis_store import HypothesisStore
+from app.services.pending_ability_catalog import (
+    generate_pending_abilities,
+    hypothesis_as_pending_ability,
+)
 from app.services.user_data import user_data_path
 from app.services.trial_store import TrialStore
 from app.services.task_selector import recommend_trial_task
@@ -75,6 +79,10 @@ def _task_coach_agent() -> TaskCoachAgent:
 
 def _profile_store() -> ProfileStore:
     return ProfileStore(user_data_path(get_settings().profile_db_path))
+
+
+def _hypothesis_store() -> HypothesisStore:
+    return HypothesisStore(_profile_store().db_path)
 
 
 def _dynamic_trial_store() -> DynamicTrialStore:
@@ -149,6 +157,7 @@ def create_trial_recommendation(
             profile_store.get_completed_task_ids(),
             evidence_records=profile_store.get_evidence_records(),
             target_role=request.target_role,
+            unsure_abilities=HypothesisStore(profile_store.db_path).list_all("pending"),
         )
         _record_trial_event(
             "trial.recommendation.select",
@@ -168,12 +177,36 @@ def create_dynamic_trial_session(
     request: DynamicTrialSessionCreateRequest,
 ) -> DynamicTrialSession:
     task = get_task_definition(request.task_id)
-    confirmed_cards = _profile_store().get_profile().cards
-    pending_abilities = generate_pending_abilities(task, confirmed_cards)
+    hypothesis = None
+    if request.hypothesis_id:
+        try:
+            hypothesis = _hypothesis_store().get(request.hypothesis_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="没有找到这个还不确定的能力。") from exc
+        if hypothesis.status != "pending" or hypothesis.task_id != request.task_id:
+            raise HTTPException(status_code=409, detail="请先为这个能力选好要做的任务。")
+        if hypothesis.session_id:
+            # One open test per ability: hand back the existing session.
+            return _get_dynamic_session(hypothesis.session_id)
+        pending_abilities = [hypothesis_as_pending_ability(task, hypothesis)]
+    else:
+        confirmed_cards = _profile_store().get_profile().cards
+        pending_abilities = generate_pending_abilities(task, confirmed_cards)
     session = _dynamic_trial_store().create_session(
         request.task_id,
-        DynamicTrialAnswer(pending_abilities=pending_abilities),
+        DynamicTrialAnswer(
+            pending_abilities=pending_abilities,
+            hypothesis_id=request.hypothesis_id,
+        ),
     )
+    if hypothesis is not None:
+        _hypothesis_store().update(
+            hypothesis.id,
+            "task_started",
+            {"session_id": session.id},
+            task_id=session.task_id,
+            session_id=session.id,
+        )
     _record_trial_event(
         "trial.session.create",
         {"session_id": session.id, "task_id": session.task_id},
@@ -197,6 +230,7 @@ def save_dynamic_trial_answer(
         # Pending abilities are generated from the immutable task definition.
         # Never let a client invent or rewrite them when saving an answer.
         request.answer.pending_abilities = session.answer.pending_abilities
+        request.answer.hypothesis_id = session.answer.hypothesis_id
         _normalize_card_play(session.task_id, request.answer, profile_store)
         if request.answer.card_play_completed:
             _validate_card_play(session.task_id, request.answer, profile_store)
@@ -287,6 +321,7 @@ async def submit_dynamic_trial_session(session_id: str) -> DynamicTrialSession:
             )
             submitted = _dynamic_trial_store().submit(session_id, observed_evidence, evaluation)
             profile_store.record_observed_evidence(session_id, observed_evidence, evaluation)
+            _mark_hypothesis_tested(submitted)
             _record_trial_event(
                 "trial.submit.evaluate",
                 {
@@ -305,6 +340,32 @@ async def submit_dynamic_trial_session(session_id: str) -> DynamicTrialSession:
         except ValueError as exc:
             logger.warning("dynamic trial evaluation invalid session_id=%s reason=%s", session_id, exc)
             raise HTTPException(status_code=502, detail="Qwen 评价未通过结构化校验，请稍后重试。") from exc
+
+
+def _mark_hypothesis_tested(session: DynamicTrialSession) -> None:
+    hypothesis_id = session.answer.hypothesis_id
+    if not hypothesis_id:
+        return
+    try:
+        current = _hypothesis_store().get(hypothesis_id)
+        _hypothesis_store().update(
+            hypothesis_id,
+            "task_submitted",
+            {
+                "awaiting_decision": True,
+                "tested_task_ids": list(dict.fromkeys([*current.tested_task_ids, session.task_id])),
+            },
+            task_id=session.task_id,
+            session_id=session.id,
+            expected_session_id=session.id,
+            details={
+                "observed_level": session.evaluation.observed_level if session.evaluation else None,
+                "confidence": session.evaluation.confidence if session.evaluation else None,
+            },
+        )
+    except (KeyError, ValueError):
+        # The student confirmed or cleared it elsewhere while the task was open.
+        logger.info("hypothesis no longer open session_id=%s", session.id)
 
 
 async def _verify_dynamic_evaluation(

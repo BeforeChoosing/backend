@@ -19,6 +19,7 @@ from app.services.llm_gateway import DashScopeQwenGateway, LLMGatewayError, llm_
 from app.services.runtime_log import log_event
 from app.services.audit_log import record_business_event
 from app.services.model_response_cache import ModelResponseCache
+from app.services.hypothesis_store import HypothesisStore
 from app.services.profile_store import ProfileStore
 from app.services.user_data import user_data_path
 from app.services.task_selector import recommend_trial_task
@@ -51,6 +52,33 @@ def _career_agent() -> CareerAgent:
 
 def _model_cache() -> ModelResponseCache:
     return ModelResponseCache(_profile_store().db_path)
+
+
+_STATE_MEANING = {
+    "pending": "用户还不确定自己有没有这项能力",
+    "accepted": "用户做完任务或重新看过后，确认这像自己",
+    "revised": "用户做完任务后改了说法并确认像自己，这里的名称和说明就是改后的内容",
+    "rejected": "用户做完任务后认为这不像自己",
+}
+
+
+def _ability_states(hypotheses: list) -> dict[str, list[dict]]:
+    """Summarise what the student is unsure about and has recently decided."""
+    def summary(item) -> dict:
+        return {
+            "title": item.proposal.title,
+            "description": item.proposal.description,
+            "status": item.status,
+            "meaning": _STATE_MEANING[item.status],
+            "tested_task_ids": item.tested_task_ids,
+        }
+
+    recent = sorted(hypotheses, key=lambda item: item.updated_at, reverse=True)
+    states = {
+        "unsure": [summary(item) for item in recent if item.status == "pending"][:5],
+        "decided": [summary(item) for item in recent if item.status != "pending"][:5],
+    }
+    return states if any(states.values()) else {}
 
 
 def _record_recommendation_event(
@@ -208,11 +236,14 @@ async def create_career_recommendation(
         )
         if not retrieved:
             raise HTTPException(status_code=503, detail="暂时没有找到可参考的岗位资料。")
+        hypotheses = HypothesisStore(_profile_store().db_path).list_all()
+        ability_states = _ability_states(hypotheses)
         task_recommendation = recommend_trial_task(
             cards,
             _profile_store().get_completed_task_ids(),
             evidence_records=_profile_store().get_evidence_records(),
             target_role=request.target_role,
+            unsure_abilities=[item for item in hypotheses if item.status == "pending"],
         )
         cache_key = ModelResponseCache.fingerprint(
             {
@@ -223,6 +254,7 @@ async def create_career_recommendation(
                 "retrieved": [chunk.__dict__ for chunk in retrieved],
                 "next_task": task_recommendation.selected_task.model_dump(mode="json"),
                 "next_task_reason": task_recommendation.reason,
+                "ability_states": ability_states,
             }
         )
         lock = _recommendation_locks.setdefault(cache_key, asyncio.Lock())
@@ -246,6 +278,7 @@ async def create_career_recommendation(
                 retrieved,
                 task_recommendation.selected_task,
                 task_recommendation.reason,
+                **({"ability_states": ability_states} if ability_states else {}),
             )
             recommendation = _apply_retrieval_coverage_guard(
                 recommendation,

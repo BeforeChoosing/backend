@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
-from app.api import audit, auth, career, profile, trial
+from app.api import audit, auth, career, hypotheses, profile, trial
 
 
 @pytest.fixture
@@ -21,7 +21,7 @@ def authenticated_client(tmp_path, monkeypatch):
     """
     settings = replace(main.settings, profile_db_path=str(tmp_path / 'accounts.db'))
     monkeypatch.setattr(main, 'settings', settings)
-    for module in (audit, auth, career, profile, trial):
+    for module in (audit, auth, career, hypotheses, profile, trial):
         monkeypatch.setattr(module, 'get_settings', lambda: settings)
     with TestClient(main.app) as client:
         response = client.post('/api/v1/auth/register', json={

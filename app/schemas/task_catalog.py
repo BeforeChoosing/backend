@@ -112,7 +112,7 @@ class DynamicTrialCardPlayRound(BaseModel):
 class DynamicTrialPendingAbility(BaseModel):
     id: str = Field(min_length=1, max_length=160)
     challenge_id: str = Field(min_length=1, max_length=120)
-    title: str = Field(min_length=1, max_length=20)
+    title: str = Field(min_length=1, max_length=80)
     description: str = Field(min_length=1, max_length=300)
     target_skills: list[str] = Field(min_length=1, max_length=3)
     status: Literal["pending"] = "pending"
@@ -133,6 +133,8 @@ class DynamicTrialAnswer(BaseModel):
     coach_usage: list["DynamicTrialCoachUsage"] = Field(default_factory=list, max_length=20)
     event_decision: Literal["维持", "调整"] | None = None
     event_response: str = Field(default="", max_length=1200)
+    # Server-owned: the unconfirmed ability this session is meant to test.
+    hypothesis_id: str | None = Field(default=None, max_length=80)
 
 
 class DynamicTrialCoachUsage(BaseModel):
@@ -173,6 +175,7 @@ class DynamicTrialSession(BaseModel):
 
 class DynamicTrialSessionCreateRequest(BaseModel):
     task_id: TaskId
+    hypothesis_id: str | None = Field(default=None, max_length=80)
 
 
 class DynamicTrialAnswerUpdateRequest(BaseModel):
